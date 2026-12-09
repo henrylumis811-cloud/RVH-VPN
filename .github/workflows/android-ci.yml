@@ -1,0 +1,133 @@
+name: RVH VPN Android CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rvh-vpn-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build pinned libXray and RVH Android app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout RVH VPN
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned official libXray release
+        uses: actions/checkout@v4
+        with:
+          repository: XTLS/libXray
+          # Use the published release tag, not the abbreviated commit SHA.
+          # actions/checkout resolves branch/tag refs during its fetch phase.
+          ref: refs/tags/v26.11.9
+          path: .ci/libXray
+          fetch-depth: 1
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Verify libXray release commit
+        working-directory: .ci/libXray
+        run: |
+          actual="$(git rev-parse --short=7 HEAD)"
+          echo "Checked out libXray commit: $actual"
+          test "$actual" = "5a0f7d8"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 12266719
+          accept-android-sdk-licenses: false
+          # The legacy "tools" SDK package is no longer published.
+          packages: platform-tools
+
+      - name: Accept Android SDK licenses non-interactively
+        shell: bash
+        run: |
+          # Keep the sdkmanager exit code; do not fail because `yes` receives SIGPIPE.
+          set +o pipefail
+          yes | sdkmanager --licenses
+
+      - name: Install Android platform and build tools
+        shell: bash
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r30
+          add-to-path: true
+
+      - name: Build official libXray Android AAR
+        working-directory: .ci/libXray
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          go mod download
+          python3 build/main.py android
+          test -s libXray.aar
+          mkdir -p "$GITHUB_WORKSPACE/app/libs"
+          cp libXray.aar "$GITHUB_WORKSPACE/app/libs/libXray.aar"
+          mkdir -p "$GITHUB_WORKSPACE/.ci/output"
+          unzip -p libXray.aar classes.jar > "$GITHUB_WORKSPACE/.ci/output/libXray-classes.jar"
+          jar tf "$GITHUB_WORKSPACE/.ci/output/libXray-classes.jar" \
+            | grep -E '(^|/)(LibXray|DialerController|ProcessFinder)(\$[^/]*)?\.class$' \
+            > "$GITHUB_WORKSPACE/.ci/output/libxray-android-binding-classes.txt" || true
+          test -s "$GITHUB_WORKSPACE/.ci/output/libxray-android-binding-classes.txt"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Run unit tests
+        run: gradle --no-daemon :app:testDebugUnitTest
+
+      - name: Assemble debug APK
+        run: gradle --no-daemon :app:assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rvh-vpn-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload native AAR and binding inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: rvh-vpn-libxray-android
+          path: |
+            app/libs/libXray.aar
+            .ci/output/libxray-android-binding-classes.txt
+          if-no-files-found: error
+          retention-days: 14
